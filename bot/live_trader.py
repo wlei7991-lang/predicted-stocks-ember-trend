@@ -57,9 +57,19 @@ DEFAULT_UNIVERSE: tuple[str, ...] = (
 
 DEFENSIVE_SYMBOLS: frozenset[str] = frozenset({"SPY", "XLV", "XLP", "LLY"})
 
+YAHOO_SPARK_ENDPOINTS: tuple[str, ...] = (
+    "https://query1.finance.yahoo.com/v8/finance/spark?symbols={symbols}&range=5d&interval=5m",
+    "https://query2.finance.yahoo.com/v8/finance/spark?symbols={symbols}&range=5d&interval=5m",
+)
+
 YAHOO_ENDPOINTS: tuple[str, ...] = (
     "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=5m&range=5d&includePrePost=false",
     "https://query2.finance.yahoo.com/v8/finance/chart/{symbol}?interval=5m&range=5d&includePrePost=false",
+)
+
+CNBC_BATCH_URL = (
+    "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol"
+    "?symbols={symbols}&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json&events=1"
 )
 
 # Risk & MPPM(gamma=10) parameters
@@ -392,15 +402,98 @@ class PredictedClient:
 
 
 class QuoteFetcher:
+    """Multi-source intraday US equities quote fetcher (stdlib only).
+
+    Primary: Yahoo Finance v8/finance/spark batch (1 HTTP call for entire universe).
+    Overlay: CNBC restQuote batch for fresh real-time last prices.
+    Fallback: Yahoo Finance v8/finance/chart per-symbol for any missing ticker.
+    """
+
     def __init__(self, timeout: int = 12):
         self.timeout = timeout
         self._headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
             "Accept": "application/json",
         }
+        self._cnbc_history: dict[str, list[float]] = {}
+
+    def _fetch_yahoo_spark_batch(self, symbols: list[str]) -> dict[str, QuoteSeries]:
+        joined = ",".join(quote(s, safe="") for s in symbols)
+        last_err: Exception | None = None
+        for idx, template in enumerate(YAHOO_SPARK_ENDPOINTS):
+            url = template.format(symbols=joined)
+            for attempt in range(2):
+                req = Request(url, headers=self._headers, method="GET")
+                try:
+                    with urlopen(req, timeout=self.timeout) as resp:
+                        doc = json.loads(resp.read().decode("utf-8"))
+                    if not isinstance(doc, dict):
+                        continue
+                    out: dict[str, QuoteSeries] = {}
+                    for sym in symbols:
+                        entry = doc.get(sym)
+                        if not isinstance(entry, dict):
+                            continue
+                        raw_closes = entry.get("close") or []
+                        raw_ts = entry.get("timestamp") or []
+                        closes: list[float] = []
+                        clean_ts: list[int] = []
+                        for i, c in enumerate(raw_closes):
+                            if c is None:
+                                continue
+                            cf = float(c)
+                            if math.isfinite(cf) and cf > 0.0:
+                                closes.append(cf)
+                                clean_ts.append(int(raw_ts[i]) if i < len(raw_ts) else 0)
+                        if len(closes) < 20:
+                            continue
+                        last_px = float(entry.get("fulldayPrice") or closes[-1])
+                        if not math.isfinite(last_px) or last_px <= 0.0:
+                            last_px = closes[-1]
+                        out[sym] = QuoteSeries(
+                            symbol=sym,
+                            last_price=last_px,
+                            closes=closes,
+                            highs=list(closes),
+                            lows=list(closes),
+                            volumes=[0.0] * len(closes),
+                            timestamps=clean_ts,
+                            regular_market_price=last_px,
+                        )
+                    if out:
+                        return out
+                except (HTTPError, URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+                    last_err = exc
+                    time.sleep(0.5 * (attempt + 1) + idx * 0.3)
+        if last_err is not None:
+            log(f"Yahoo spark batch fetch warning: {last_err}", err=True)
+        return {}
+
+    def _fetch_cnbc_live_prices(self, symbols: list[str]) -> dict[str, float]:
+        joined = "|".join(quote(s, safe="") for s in symbols)
+        url = CNBC_BATCH_URL.format(symbols=joined)
+        req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+        try:
+            with urlopen(req, timeout=self.timeout) as resp:
+                doc = json.loads(resp.read().decode("utf-8"))
+            quotes = (doc.get("FormattedQuoteResult") or {}).get("FormattedQuote") or []
+            if isinstance(quotes, dict):
+                quotes = [quotes]
+            out: dict[str, float] = {}
+            for item in quotes:
+                sym = str(item.get("symbol") or "").upper()
+                raw_last = str(item.get("last") or "").replace(",", "").strip()
+                if sym and raw_last:
+                    try:
+                        px = float(raw_last)
+                        if math.isfinite(px) and px > 0.0:
+                            out[sym] = px
+                    except ValueError:
+                        continue
+            return out
+        except Exception as exc:
+            log(f"CNBC live quote overlay warning: {exc}", err=True)
+            return {}
 
     def fetch_symbol(self, symbol: str) -> QuoteSeries | None:
         last_err: Exception | None = None
@@ -416,7 +509,7 @@ class QuoteFetcher:
                         return series
                 except (HTTPError, URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
                     last_err = exc
-                    time.sleep(0.35 * (attempt + 1) + idx * 0.2)
+                    time.sleep(0.5 * (attempt + 1) + idx * 0.3)
         log(f"Quote fetch failed for {symbol}: {last_err}", err=True)
         return None
 
@@ -478,12 +571,26 @@ class QuoteFetcher:
         )
 
     def fetch_universe(self, symbols: list[str]) -> dict[str, QuoteSeries]:
-        out: dict[str, QuoteSeries] = {}
-        for sym in symbols:
+        out = self._fetch_yahoo_spark_batch(symbols)
+        cnbc_prices = self._fetch_cnbc_live_prices(symbols)
+
+        # Overlay fresh CNBC real-time last price if available
+        for sym, px in cnbc_prices.items():
+            if sym in out:
+                out[sym].last_price = px
+                out[sym].regular_market_price = px
+
+        # Fallback per-symbol chart fetch only for any symbols missing from spark batch
+        missing = [s for s in symbols if s not in out]
+        for sym in missing:
             series = self.fetch_symbol(sym)
             if series is not None:
+                if sym in cnbc_prices:
+                    series.last_price = cnbc_prices[sym]
+                    series.regular_market_price = cnbc_prices[sym]
                 out[sym] = series
-            time.sleep(0.08)  # Polite pacing against Yahoo Finance
+            time.sleep(0.25)
+
         return out
 
 
