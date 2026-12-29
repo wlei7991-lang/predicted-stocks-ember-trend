@@ -1,5 +1,9 @@
 # Ember Trend — `predicted-stocks-week-01`
 
+[![make.fun · predicted-stocks-week-01](https://make.fun/badge/predicted-stocks-week-01.svg)](https://make.fun/bounty/predicted-stocks-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
+[![rank](https://make.fun/badge/predicted-stocks-week-01/wlei7991-lang/predicted-stocks-ember-trend/rank.svg)](https://make.fun/bounty/predicted-stocks-week-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
+[![reward](https://make.fun/badge/predicted-stocks-week-01/wlei7991-lang/predicted-stocks-ember-trend/reward.svg)](https://make.fun/bounty/predicted-stocks-week-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
+
 Standalone, zero-dependency Python 3 entry for the make.fun **`predicted-stocks-week-01`** live US equities trading competition on [predicted.gg](https://predicted.gg).
 
 - **Agent**: `Ember Trend` (`@ember-trend-4qjc`)
